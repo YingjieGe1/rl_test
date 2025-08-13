@@ -7,34 +7,40 @@ from gazebo_msgs.msg import EntityState
 from gazebo_msgs.srv import SetEntityState
 import rclpy
 
-def set_robot_to_training_position(env):
+from scipy.spatial.transform import Rotation as R
+
+def set_robot_to_training_position(env, yaw_deg=90.0):
+    """将机器人放置在训练起始位置，允许用角度设置朝向"""
     client = env.reset_client
     while not client.wait_for_service(timeout_sec=0.1):
         rclpy.spin_once(env.node, timeout_sec=0.1)
         env.node.get_logger().info("等待 /demo/set_entity_state 服务...")
 
+    # 将 yaw 角度转换为四元数（仅绕 z 轴）
+    r = R.from_euler('z', yaw_deg, degrees=True)
+    quat = r.as_quat()  # [x, y, z, w]
+
     state = EntityState()
     state.name = 'GO1'
     state.pose.position.x = -2.0
-    state.pose.position.y = -3.0
+    state.pose.position.y = -2.0
     state.pose.position.z = 0.2645
-    state.pose.orientation.x = 0.0
-    state.pose.orientation.y = 0.0
-    state.pose.orientation.z = 0.4226
-    state.pose.orientation.w = 0.9063
+    state.pose.orientation.x = quat[0]
+    state.pose.orientation.y = quat[1]
+    state.pose.orientation.z = quat[2]
+    state.pose.orientation.w = quat[3]
 
     req = SetEntityState.Request()
     req.state = state
     future = client.call_async(req)
 
-    # 等待服务完成
     start = time.time()
     while not future.done():
         rclpy.spin_once(env.node, timeout_sec=0.1)
         if time.time() - start > 5.0:
             env.node.get_logger().error("❌ 设置位置超时")
             return
-    env.node.get_logger().info("✅ 已将 GO1 设置回训练起点")
+    env.node.get_logger().info(f"✅ 已将 GO1 设置回训练起点，朝向 yaw={yaw_deg:.1f}°")
 
 
 def main():

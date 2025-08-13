@@ -14,6 +14,7 @@ import pty
 import os
 import subprocess
 import select
+from datetime import datetime
 
 from gazebo_msgs.srv import SetEntityState
 from gazebo_msgs.msg import EntityState
@@ -79,7 +80,7 @@ class ZebraCrossingEnv(gym.Env):
         self.observation_space = spaces.Box(low=0, high=255, shape=(84, 84, 3), dtype=np.uint8)
         self.action_space = spaces.Discrete(3)  # 0: 前进, 1: 左转, 2: 右转
 
-        self.max_steps = 70
+        self.max_steps = 50
         self.current_step = 0
 
         self.save_dir = save_dir
@@ -103,6 +104,18 @@ class ZebraCrossingEnv(gym.Env):
         self.enable_random_mirror = enable_random_mirror
         self.mirror_across_x_axis = False  # 初始化为 False
 
+        self.frame_count = 0
+        self.zero_reward_count = 0
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.reward_log_path = f"ppo_logs/manual_rewards_{timestamp}.csv"
+        os.makedirs(os.path.dirname(self.reward_log_path), exist_ok=True)
+
+        with open(self.reward_log_path, "w") as f:
+            f.write("episode,reward\n")
+
+        self.current_episode_reward = 0.0
+        self.episode_index = 0
 
     def _gui_loop(self):
         cv2.namedWindow("ZebraCrossing Observation", cv2.WINDOW_NORMAL)
@@ -176,26 +189,32 @@ class ZebraCrossingEnv(gym.Env):
             self.image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         self.image_received.set()
 
-
     def _get_image(self):
-        # 等待新图像
+        # 1) 清除旧标志，保证等到“下一帧”
         self.image_received.clear()
+
+        # 2) 主动拉取直到回调 set 了事件
         while not self.image_received.is_set():
             rclpy.spin_once(self.node, timeout_sec=0.1)
 
+        # 3) 拷贝、resize 和保存
         with self.image_lock:
             img = self.image.copy()
 
         # 🚀 裁剪上方 2/5
         h = img.shape[0]
-        crop_start = int(h * 2 / 5)
+        crop_start = int(h * 6 / 11)
         img = img[crop_start:, :, :]
 
         # 🚀 缩放到 (84, 84)
         img = cv2.resize(img, (84, 84)).astype(np.uint8)
-        # cv2.circle(img, center=(0, 80), radius=2, color=(0, 0, 255), thickness=-1)
 
-        # 4) 显示并处理 GUI 事件
+        # 🚀 保存图像
+        # filename = os.path.join(self.save_dir, f"frame_{self.frame_count:05d}.png")
+        # cv2.imwrite(filename, img)
+        # self.frame_count += 1
+
+        # 🚀 显示图像
         cv2.imshow("ZebraCrossing Observation", img)
         cv2.waitKey(1)
 
@@ -253,7 +272,7 @@ class ZebraCrossingEnv(gym.Env):
         # return position, orientation
 
     def _compute_reward(self, obs):
-        self.get_robot_pose_and_orientation()
+
         y = self.current_y
         yaw = self.current_yaw
 
@@ -271,8 +290,6 @@ class ZebraCrossingEnv(gym.Env):
         if not self.entered_line_following:
             # 阶段1：从侧面接近黑线
             r_approach = (self.current_y - self.last_y) * 5
-            self.last_y = self.current_y # 越接近 y=0 奖励越高
-            self.last_x = self.current_x
             reward = r_approach
             print(f"STEP {self.current_step}] y = {y:.3f}, yaw = {yaw:.3f}, reward = {reward:.3f}")
             return reward
@@ -289,18 +306,23 @@ class ZebraCrossingEnv(gym.Env):
             reward_wide = 0.5 + 0.5 * self.leaky_cosine(np.pi * angle_error / 50)
             r_angle = reward_wide + reward_narrow
             r_pos = np.exp(-offset_y ** 2 / 0.1)
+            r_step = 0
             if self.mirror_across_x_axis:
                 r_destination = -(self.current_x - self.last_x)
-                if self.current_x <= -1.5 and abs(self.current_y) < 0.2:
-                    r_destination = 15
+                if self.current_x <= -1.25 and abs(self.current_y) < 0.2:
+                    r_destination = 5
+                    r_step = (50 -self.current_step) * 0.4
             else:
                 r_destination = self.current_x - self.last_x
-                if self.current_x >= 5.5 and abs(self.current_y) < 0.2:
-                    r_destination = 15
-            self.last_x = self.current_x
-            reward = 0.1 * r_angle + 0.2 * r_pos + 2 * r_destination
+                if self.current_x >= 2.25 and abs(self.current_y) < 0.2:
+                    r_destination = 5
+                    r_step = (50 - self.current_step) * 0.4
+
+            reward = 0.125 * r_angle + 0.25 * r_pos + 2 * r_destination + r_step
+            # reward = 0.1 * r_angle + 0.2 * r_pos + r_step
             print(
-                f"[STEP {self.current_step}] follow_line x = {self.current_x:.3f}, y = {self.current_y:.3f}, reward = {reward:.3f} = {r_angle * 0.1:.3f} + {r_pos * 0.2:.3f} + {r_destination * 2:.3f}")
+                f"[STEP {self.current_step}] follow_line x = {self.current_x:.3f}, y = {self.current_y:.3f}, reward = {reward:.3f} = {r_angle * 0.125:.3f} + {r_pos * 0.25:.3f} + {r_destination * 2:.3f} + {r_step:.3f}")
+                # f"[STEP {self.current_step}] follow_line x = {self.current_x:.3f}, y = {self.current_y:.3f}, reward = {reward:.3f} = {r_angle * 0.1:.3f} + {r_pos * 0.2:.3f} + {r_step:.3f}")
         return reward
 
     def _check_done(self, obs):
@@ -311,14 +333,14 @@ class ZebraCrossingEnv(gym.Env):
 
             # ✅ 成功条件：通过终点线，且偏离不大
             if not self.entered_line_following:
-                if abs(y) > 3.5:
+                if abs(y) > 2.7:
                     print(f"[FAIL] 偏离车道 y={y:.2f}")
                     return True
-                if x > 6.9:
+                if x > 3.9:
                     print(f"[FAIL] 偏离车道 x={x:.2f}")
                     return True
                 return self.current_step >= self.max_steps
-            if x <= -1.5 and abs(y) < 0.2:
+            if x <= -1.25and abs(y) < 0.2:
                 print(f"[DONE] 成功到达终点 x={x:.2f}, y={y:.2f}")
                 return True
 
@@ -327,21 +349,21 @@ class ZebraCrossingEnv(gym.Env):
                 print(f"[FAIL] 偏离车道 y={y:.2f}")
                 return True
 
-            if x > 6.5:
+            if x > 3.5:
                 print(f"[FAIL] 偏离车道 x={x:.2f}")
                 return True
 
         else:
             # ✅ 成功条件：通过终点线，且偏离不大
             if not self.entered_line_following:
-                if abs(y) > 3.5:
+                if abs(y) > 2.7:
                     print(f"[FAIL] 偏离车道 y={y:.2f}")
                     return True
                 if x < -2.9:
                     print(f"[FAIL] 偏离车道 x={x:.2f}")
                     return True
                 return self.current_step >= self.max_steps
-            if x >= 5.5 and abs(y) < 0.2:
+            if x >= 2.25 and abs(y) < 0.2:
                 print(f"[DONE] 成功到达终点 x={x:.2f}, y={y:.2f}")
                 return True
 
@@ -363,7 +385,7 @@ class ZebraCrossingEnv(gym.Env):
 
     def reset_robot_position(
             self,
-            base_position=(-2.0, -3.0, 0.41),
+            base_position=(-2.0, -2.0, 0.41),
             base_yaw_deg = 45.0,
             position_perturb_range = 0.6,
             yaw_perturb_range_deg = 30
@@ -387,7 +409,7 @@ class ZebraCrossingEnv(gym.Env):
         # 🪞 如果启用了镜像，用指定的对称起点
         if self.mirror_across_x_axis:
             print("mirror_across_x_axis")
-            base_position = (6.0, -3.0, 0.41)
+            base_position = (3.0, -2.0, 0.41)
             base_yaw_deg = 135.0
 
         # 等待并调用 Gazebo 服务重置位置
@@ -498,17 +520,18 @@ class ZebraCrossingEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
 
-        self.randomize_environment()
         # episode 前进入运动模式
         super().reset(seed=seed)
         self.entered_line_following = False
         self.current_step = 0
-        self.reset_robot_position()
+        # self.reset_robot_position()
         obs = self._get_image()
-        print("💡 obs shape =", obs.shape)
+
+        # print("💡 obs shape =", obs.shape)
         time.sleep(1)
         self.set_motion_mode()
         time.sleep(1)
+        self.get_robot_pose_and_orientation()
         return obs, {}
 
     def _check_fallen_or_gone(self):
@@ -559,11 +582,29 @@ class ZebraCrossingEnv(gym.Env):
         return False
 
     def step(self, action):
+        self.last_x = self.current_x
+        self.last_y = self.current_y
         self._send_action(action)
         obs = self._get_image()
+        self.get_robot_pose_and_orientation()
         reward = self._compute_reward(obs)
+        self.current_episode_reward += reward
         done = self._check_done(obs)
         self.current_step += 1
+
+        # 🚨 检测是否连续 reward 为 0
+
+
+        if abs(reward) <= 0.001:
+            self.zero_reward_count += 1
+            print("reward zero:",self.zero_reward_count)
+
+        if self.zero_reward_count >= 100:
+            self.node.get_logger().error("🛑 连续 100 步 reward=0，可能卡死，重启 Gazebo")
+            self.zero_reward_count = 0
+            subprocess.call(['gnome-terminal', '--', 'bash', './reset_sim.sh'])
+            time.sleep(10)
+            raise RuntimeError("Robot stuck (100 zero-reward steps). Gazebo restarted.")
 
         # 🟡 加入摔倒或消失检测
         if self._check_fallen_or_gone():
@@ -577,8 +618,12 @@ class ZebraCrossingEnv(gym.Env):
             raise RuntimeError("Gazebo crashed and was reset. Restart training loop.")
 
         if done:
-
+            print("total_reward:", self.current_episode_reward,"-------------------------")
             self.stand_still()
+            with open(self.reward_log_path, "a") as f:
+                f.write(f"{self.episode_index},{self.current_episode_reward:.4f}\n")
+            self.episode_index += 1
+            self.current_episode_reward = 0.0
         return obs, reward, done, False, {}
 
     def close(self):

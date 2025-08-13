@@ -27,7 +27,13 @@ def make_env():
     if rclpy.ok():
         rclpy.shutdown()
     env = ZebraCrossingEnv(enable_random_mirror=True)
-    env = Monitor(env)
+
+    # ✅ 自动命名带时间戳的 CSV 文件
+    os.makedirs("ppo_logs", exist_ok=True)
+    now = datetime.now().strftime("%Y%m%d_%H%M%S")
+    monitor_filename = f"ppo_logs/monitor_{now}.csv"
+    env = Monitor(env, filename=monitor_filename)
+
     return DummyVecEnv([lambda: env])
 
 
@@ -44,7 +50,7 @@ def load_or_create_model(env, path="ppo_checkpoints/last_model"):
 
 def main():
     os.makedirs("ppo_checkpoints", exist_ok=True)
-    total_timesteps = 200_000
+    total_timesteps = 250_000
     trained_timesteps = 0
 
     checkpoint_callback = CheckpointCallback(
@@ -59,7 +65,7 @@ def main():
         env = make_env()
         model = load_or_create_model(env)
         print("[INFO] 重新载入上次的模型")
-        print(total_timesteps - model.num_timesteps)
+        print("steps remain:", total_timesteps - model.num_timesteps)
 
         try:
             log_time = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -100,7 +106,7 @@ def main():
                 rclpy.shutdown()
             time.sleep(5)  # 稍作等待，避免重启时资源冲突
 
-    model.save("ppo_zebra_crossing_final")
+    model.save("ppo_zebra_crossing_final_0726")
     print("[✅] 最终模型保存完成")
 
 

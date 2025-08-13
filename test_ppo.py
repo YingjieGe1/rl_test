@@ -5,7 +5,7 @@ import time
 
 def main():
     # 初始化环境
-    env = ZebraCrossingEnv()
+    env = ZebraCrossingEnv(enable_random_mirror = False)
     env = DummyVecEnv([lambda: env])
 
     # 回到原点并进入站立模式
@@ -17,7 +17,7 @@ def main():
     time.sleep(5.0)  # 等待运动模式收敛
 
     # 加载模型
-    model = PPO.load("ppo_zebra_crossing_final", env=env)
+    model = PPO.load("ppo_zebra_crossing_final_0726", env=env)
 
     obs = env.reset()
     total_reward = 0
